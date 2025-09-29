@@ -1,0 +1,18 @@
+sb.magic		ok
+sb.first_sector		8 [match]
+sb.csum			91642FA0F42B1872 [match]
+sb.version		3 [cache device]
+
+dev.label		(empty)
+dev.uuid		858fe302-5891-4c68-a4c2-e774b9cbefc5
+dev.sectors_per_block	1
+dev.sectors_per_bucket	1024
+dev.cache.first_sector	1024
+dev.cache.cache_sectors	409598976
+dev.cache.total_sectors	409600000
+dev.cache.ordered	yes
+dev.cache.discard	no
+dev.cache.pos		0
+dev.cache.replacement	0 [lru]
+
+cset.uuid		2bd4e06a-b134-48e8-958c-fec7960302cf
