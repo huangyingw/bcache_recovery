@@ -4,6 +4,79 @@
 
 set -uo pipefail  # 移除 -e 避免脚本过早退出
 
+# ========== 日志配置 ==========
+LOG_DIR="/var/log/bcache-fix"
+LOG_FILE="$LOG_DIR/bcache-fix-$(date +%Y%m%d).log"
+LOG_ENABLED=true
+
+# 创建日志目录
+if [ ! -d "$LOG_DIR" ] && [ "$LOG_ENABLED" = true ]; then
+    sudo mkdir -p "$LOG_DIR" 2>/dev/null || LOG_ENABLED=false
+fi
+
+# 日志函数
+log_message() {
+    local level="$1"
+    shift
+    local message="$*"
+    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+
+    # 输出到控制台
+    case "$level" in
+        ERROR)   echo -e "\033[0;31m[错误]\033[0m $message" ;;
+        WARNING) echo -e "\033[1;33m[警告]\033[0m $message" ;;
+        INFO)    echo -e "\033[0;34m[信息]\033[0m $message" ;;
+        SUCCESS) echo -e "\033[0;32m[成功]\033[0m $message" ;;
+        *)       echo "$message" ;;
+    esac
+
+    # 写入日志文件
+    if [ "$LOG_ENABLED" = true ]; then
+        echo "[$timestamp] [$level] $message" | sudo tee -a "$LOG_FILE" >/dev/null 2>&1
+    fi
+}
+
+# ========== 锁文件机制 ==========
+LOCK_FILE="/var/run/bcache-fix.lock"
+LOCK_ACQUIRED=false
+
+# 清理函数
+cleanup() {
+    if [ "$LOCK_ACQUIRED" = true ]; then
+        sudo rm -f "$LOCK_FILE"
+        log_message INFO "释放锁文件"
+    fi
+}
+
+# 设置退出时清理
+trap cleanup EXIT INT TERM
+
+# 检查并获取锁
+acquire_lock() {
+    if [ -f "$LOCK_FILE" ]; then
+        local pid=$(cat "$LOCK_FILE" 2>/dev/null)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            log_message ERROR "另一个实例正在运行 (PID: $pid)"
+            echo "如果确认没有其他实例运行，可以删除锁文件："
+            echo "  sudo rm -f $LOCK_FILE"
+            exit 1
+        else
+            log_message WARNING "发现陈旧的锁文件，正在清理..."
+            sudo rm -f "$LOCK_FILE"
+        fi
+    fi
+
+    # 创建锁文件
+    echo $$ | sudo tee "$LOCK_FILE" >/dev/null
+    LOCK_ACQUIRED=true
+    log_message INFO "获取锁文件成功 (PID: $$)"
+}
+
+# 获取锁（除了 --help 和 --health-check 以外的操作都需要锁）
+if [ "$1" != "--help" ] && [ "$1" != "-h" ] && [ "$1" != "--health-check" ]; then
+    acquire_lock
+fi
+
 echo "========================================="
 echo "bcache 智能修复工具"
 echo "========================================="
@@ -18,7 +91,7 @@ NC='\033[0m' # No Color
 
 # 默认配置
 CACHE_DEV="${BCACHE_CACHE_DEV:-/dev/nvme0n1p3}"
-CSET_UUID="${BCACHE_CSET_UUID:-85414e69-9015-464d-91df-86c4cc1c9e13}"
+CSET_UUID="${BCACHE_CSET_UUID:-}"  # 默认为空，将自动检测或生成
 BACKING_DEVS="${BCACHE_BACKING_DEVS:-}"  # 默认为空，将自动检测
 
 # 模式控制
@@ -27,6 +100,7 @@ FORCE_MODE=false
 FAST_MODE=true  # 默认快速模式（跳过检测）
 DRY_RUN=false
 ATTACH_ONLY=false  # 只附加设备，不重建缓存
+PARALLEL_MODE=false  # 并行处理模式
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -52,6 +126,18 @@ while [[ $# -gt 0 ]]; do
             echo -e "${BLUE}>>> 只附加设备模式：不重建缓存 <<<${NC}"
             shift
             ;;
+        --health-check)
+            # 健康检查模式
+            echo "=== bcache 系统健康检查 ==="
+            acquire_lock
+            perform_health_check
+            exit 0
+            ;;
+        --parallel)
+            # 启用并行处理
+            PARALLEL_MODE=true
+            shift
+            ;;
         --help|-h)
             echo "用法: $0 [选项]"
             echo ""
@@ -67,11 +153,13 @@ while [[ $# -gt 0 ]]; do
             echo "  --attach-only     只附加设备（不重建缓存）"
             echo "  --detect          启用深度检测（可能较慢）"
             echo "  --dry-run         演练模式（只显示不执行）"
+            echo "  --health-check    执行系统健康检查"
+            echo "  --parallel        并行处理设备附加（提升性能）"
             echo "  --help            显示此帮助信息"
             echo ""
             echo "环境变量："
             echo "  BCACHE_CACHE_DEV    缓存设备路径（默认：/dev/nvme0n1p3）"
-            echo "  BCACHE_CSET_UUID    缓存集UUID（默认：85414e69-9015-464d-91df-86c4cc1c9e13）"
+            echo "  BCACHE_CSET_UUID    缓存集UUID（默认：自动检测或生成）"
             echo "  BCACHE_BACKING_DEVS 后备设备列表（默认：自动检测）"
             echo ""
             echo "安全特性："
@@ -87,6 +175,109 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# 函数：健康检查
+perform_health_check() {
+    log_message INFO "开始 bcache 系统健康检查"
+
+    local issues_found=0
+
+    # 检查缓存集
+    echo ""
+    echo "检查缓存集状态..."
+    if [ -d "/sys/fs/bcache/$CSET_UUID" ]; then
+        echo -e "  ${GREEN}✓${NC} 缓存集存在: $CSET_UUID"
+
+        # 检查缓存集详细信息
+        local cache_available=$(cat "/sys/fs/bcache/$CSET_UUID/cache_available_percent" 2>/dev/null || echo "未知")
+        local congested=$(cat "/sys/fs/bcache/$CSET_UUID/congested" 2>/dev/null || echo "未知")
+
+        echo "    可用空间: ${cache_available}%"
+        echo "    拥塞状态: $congested"
+
+        if [ "$cache_available" != "未知" ] && [ "$cache_available" -lt 10 ]; then
+            echo -e "    ${YELLOW}⚠${NC} 缓存空间不足"
+            ((issues_found++))
+        fi
+    else
+        echo -e "  ${RED}✗${NC} 缓存集不存在"
+        ((issues_found++))
+    fi
+
+    # 检查 bcache 设备
+    echo ""
+    echo "检查 bcache 设备..."
+    local total_devices=0
+    local healthy_devices=0
+    local detached_devices=0
+
+    for dev_path in /sys/block/*/*/bcache; do
+        if [ -d "$dev_path" ]; then
+            ((total_devices++))
+            device=$(echo "$dev_path" | awk -F'/' '{print $5}')
+
+            if [[ ! "$device" =~ ^(nvme|bcache) ]]; then
+                state=$(cat "$dev_path/state" 2>/dev/null || echo "no_cache")
+                cache_mode=$(cat "$dev_path/cache_mode" 2>/dev/null || echo "未知")
+                dirty_data=$(cat "$dev_path/dirty_data" 2>/dev/null || echo "0")
+
+                if [ "$state" = "clean" ] || [ "$state" = "dirty" ]; then
+                    ((healthy_devices++))
+                    echo -e "  ${GREEN}✓${NC} $device: $state (模式: $cache_mode, 脏数据: $dirty_data)"
+                else
+                    ((detached_devices++))
+                    echo -e "  ${YELLOW}⚠${NC} $device: 未附加到缓存"
+                    ((issues_found++))
+                fi
+            fi
+        fi
+    done
+
+    # 汇总报告
+    echo ""
+    echo "========================================="
+    echo "健康检查报告"
+    echo "========================================="
+    echo "设备总数: $total_devices"
+    echo "健康设备: $healthy_devices"
+    echo "未附加设备: $detached_devices"
+    echo "发现问题: $issues_found"
+
+    # 性能统计
+    if [ -d "/sys/fs/bcache/$CSET_UUID/stats_total" ]; then
+        echo ""
+        echo "性能统计："
+        local cache_hits=$(cat "/sys/fs/bcache/$CSET_UUID/stats_total/cache_hits" 2>/dev/null || echo "0")
+        local cache_misses=$(cat "/sys/fs/bcache/$CSET_UUID/stats_total/cache_misses" 2>/dev/null || echo "0")
+
+        if [ "$cache_hits" != "0" ] || [ "$cache_misses" != "0" ]; then
+            local total_io=$((cache_hits + cache_misses))
+            if [ $total_io -gt 0 ]; then
+                local hit_rate=$((cache_hits * 100 / total_io))
+                echo "  缓存命中率: ${hit_rate}%"
+                echo "  总命中次数: $cache_hits"
+                echo "  总未命中次数: $cache_misses"
+            fi
+        fi
+    fi
+
+    # 建议
+    if [ $issues_found -gt 0 ]; then
+        echo ""
+        echo -e "${YELLOW}建议：${NC}"
+        if [ $detached_devices -gt 0 ]; then
+            echo "  • 运行 $0 --attach-only 重新附加设备"
+        fi
+        if [ "$cache_available" != "未知" ] && [ "$cache_available" -lt 10 ]; then
+            echo "  • 考虑清理缓存或增加缓存容量"
+        fi
+    else
+        echo ""
+        echo -e "${GREEN}✓ 系统健康，无需操作${NC}"
+    fi
+
+    log_message INFO "健康检查完成，发现 $issues_found 个问题"
+}
 
 # 函数：询问用户（仅在交互模式下使用）
 ask_user() {
@@ -140,6 +331,39 @@ execute_cmd() {
     fi
 }
 
+# ========== UUID 自动检测 ==========
+# 如果没有指定 UUID，尝试自动检测
+if [ -z "$CSET_UUID" ]; then
+    log_message INFO "自动检测缓存集 UUID..."
+
+    # 方法1：从现有的 bcache 系统检测
+    for uuid_dir in /sys/fs/bcache/*; do
+        if [ -d "$uuid_dir" ] && [ "$uuid_dir" != "/sys/fs/bcache/*" ]; then
+            potential_uuid=$(basename "$uuid_dir")
+            if [[ "$potential_uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+                CSET_UUID="$potential_uuid"
+                log_message SUCCESS "检测到现有缓存集 UUID: $CSET_UUID"
+                break
+            fi
+        fi
+    done
+
+    # 方法2：从缓存设备检测
+    if [ -z "$CSET_UUID" ] && [ -b "$CACHE_DEV" ]; then
+        uuid=$(sudo bcache-super-show "$CACHE_DEV" 2>/dev/null | grep "cset.uuid" | awk '{print $2}')
+        if [ -n "$uuid" ] && [ "$uuid" != "(null)" ]; then
+            CSET_UUID="$uuid"
+            log_message SUCCESS "从缓存设备检测到 UUID: $CSET_UUID"
+        fi
+    fi
+
+    # 方法3：生成新的 UUID
+    if [ -z "$CSET_UUID" ]; then
+        CSET_UUID=$(uuidgen)
+        log_message WARNING "未检测到现有 UUID，生成新的: $CSET_UUID"
+    fi
+fi
+
 # ========== 配置检测（可选） ==========
 if [ "$FAST_MODE" = false ]; then
     echo ""
@@ -154,7 +378,9 @@ if [ "$FAST_MODE" = false ]; then
                 uuid=$(sudo bcache-super-show "$dev" 2>/dev/null | grep "cset.uuid" | awk '{print $2}')
                 if [ -n "$uuid" ] && [ "$uuid" != "(null)" ]; then
                     CACHE_DEV="$dev"
-                    CSET_UUID="$uuid"
+                    if [ -z "$CSET_UUID" ]; then
+                        CSET_UUID="$uuid"
+                    fi
                     print_status "success" "检测到缓存设备: $CACHE_DEV"
                     break
                 fi
@@ -409,53 +635,97 @@ if [ "$DRY_RUN" = false ]; then
     success_count=0
     fail_count=0
 
-    for dev in $BACKING_DEVS; do
+    # 函数：附加单个设备
+    attach_device() {
+        local dev="$1"
+
         # 解析设备名
         if [[ "$dev" =~ ^(sd[a-z]+)([0-9]+)$ ]]; then
             disk="${BASH_REMATCH[1]}"
             part="${BASH_REMATCH[2]}"
         else
             echo "   $dev: 跳过（无法解析）"
-            continue
+            return 1
         fi
 
         # 检查 bcache 路径
         bcache_path="/sys/block/$disk/$dev/bcache"
         if [ ! -d "$bcache_path" ]; then
             echo "   $dev: 跳过（非 bcache 设备）"
-            continue
+            return 1
         fi
 
-        echo -n "   $dev: "
-
-        # 启动并附加（使用 || true 防止脚本退出）
+        # 启动并附加
+        local status="失败"
         if echo 1 | sudo tee "$bcache_path/running" >/dev/null 2>&1; then
             if echo "$CSET_UUID" | sudo tee "$bcache_path/attach" >/dev/null 2>&1; then
-                echo "成功"
-                ((success_count++)) || true
+                status="成功"
             else
                 # 可能已附加
                 state=$(sudo cat "$bcache_path/state" 2>/dev/null || echo "unknown")
                 if [ "$state" = "clean" ] || [ "$state" = "dirty" ]; then
-                    echo "已附加"
-                    ((success_count++)) || true
-                else
-                    echo "失败"
-                    ((fail_count++)) || true
+                    status="已附加"
                 fi
             fi
         else
             # 可能已运行
             state=$(sudo cat "$bcache_path/state" 2>/dev/null || echo "unknown")
             if [ "$state" = "clean" ] || [ "$state" = "dirty" ]; then
-                echo "已就绪"
-                ((success_count++)) || true
-            else
-                echo "失败"
-                ((fail_count++)) || true
+                status="已就绪"
             fi
         fi
-    done
+
+        echo "   $dev: $status"
+        if [ "$status" = "成功" ] || [ "$status" = "已附加" ] || [ "$status" = "已就绪" ]; then
+            return 0
+        else
+            return 1
+        fi
+    }
+
+    if [ "$PARALLEL_MODE" = true ]; then
+        log_message INFO "使用并行模式附加设备..."
+        echo "   并行附加 $(echo $BACKING_DEVS | wc -w) 个设备..."
+
+        # 创建临时文件存储结果
+        TEMP_DIR=$(mktemp -d)
+        trap "rm -rf $TEMP_DIR" EXIT
+
+        # 并行执行
+        for dev in $BACKING_DEVS; do
+            {
+                if attach_device "$dev"; then
+                    echo "success" > "$TEMP_DIR/$dev.result"
+                else
+                    echo "fail" > "$TEMP_DIR/$dev.result"
+                fi
+            } &
+        done
+
+        # 等待所有后台任务完成
+        wait
+
+        # 统计结果
+        for dev in $BACKING_DEVS; do
+            if [ -f "$TEMP_DIR/$dev.result" ]; then
+                result=$(cat "$TEMP_DIR/$dev.result")
+                if [ "$result" = "success" ]; then
+                    ((success_count++)) || true
+                else
+                    ((fail_count++)) || true
+                fi
+            fi
+        done
+    else
+        # 串行模式
+        for dev in $BACKING_DEVS; do
+            if attach_device "$dev"; then
+                ((success_count++)) || true
+            else
+                ((fail_count++)) || true
+            fi
+        done
+    fi
 
     # 显示结果
     echo ""
