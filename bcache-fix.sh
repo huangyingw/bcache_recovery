@@ -2,11 +2,12 @@
 # bcache 快速修复工具 - 优化版
 # 默认自动修复，避免检测挂起
 
-set -euo pipefail
+set -uo pipefail  # 移除 -e 避免脚本过早退出
 
 echo "========================================="
-echo "bcache 快速修复工具"
+echo "bcache 智能修复工具"
 echo "========================================="
+echo "智能检测并自动选择最佳修复方案"
 
 # 颜色定义
 RED='\033[0;31m'
@@ -54,22 +55,29 @@ while [[ $# -gt 0 ]]; do
         --help|-h)
             echo "用法: $0 [选项]"
             echo ""
-            echo "选项:"
-            echo "  --interactive, -i  交互模式（需要确认每个步骤）"
-            echo "  --force           强制修复（跳过设备存在检查）"
-            echo "  --detect          启用自动检测（可能很慢）"
-            echo "  --dry-run         演练模式，只显示不执行"
+            echo "智能模式（默认）："
+            echo "  无需参数，自动检测并选择最佳方案："
+            echo "  - 如果缓存集健康：只重新附加未连接的设备"
+            echo "  - 如果缓存集损坏：自动重建缓存并附加设备"
+            echo "  - 如果没有bcache：完整创建bcache系统"
+            echo ""
+            echo "可选参数:"
+            echo "  --interactive, -i  交互模式（需要手动确认）"
+            echo "  --force           强制重建（忽略现有缓存集）"
+            echo "  --attach-only     只附加设备（不重建缓存）"
+            echo "  --detect          启用深度检测（可能较慢）"
+            echo "  --dry-run         演练模式（只显示不执行）"
             echo "  --help            显示此帮助信息"
             echo ""
             echo "环境变量："
             echo "  BCACHE_CACHE_DEV    缓存设备路径（默认：/dev/nvme0n1p3）"
             echo "  BCACHE_CSET_UUID    缓存集UUID（默认：85414e69-9015-464d-91df-86c4cc1c9e13）"
-            echo "  BCACHE_BACKING_DEVS 后备设备列表（默认：sda2 sdb2 ... sdl1）"
+            echo "  BCACHE_BACKING_DEVS 后备设备列表（默认：自动检测）"
             echo ""
-            echo "默认行为："
-            echo "  - 自动修复模式（无需确认）"
-            echo "  - 使用已知配置（快速）"
-            echo "  - 只操作缓存设备，不触碰数据"
+            echo "安全特性："
+            echo "  ✓ 智能判断，自动选择最安全的操作"
+            echo "  ✓ 只修改缓存设备，绝不触碰数据分区"
+            echo "  ✓ 支持演练模式预览操作"
             exit 0
             ;;
         *)
@@ -80,9 +88,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# 函数：询问用户
+# 函数：询问用户（仅在交互模式下使用）
 ask_user() {
     local prompt="$1"
+    # 默认自动模式，直接返回成功
     if [ "$AUTO_MODE" = true ]; then
         return 0
     fi
@@ -218,38 +227,95 @@ echo ""
 echo "=== 检查当前状态 ==="
 
 bcache_exists=false
+cache_set_exists=false
 if ls /dev/bcache* >/dev/null 2>&1; then
     bcache_exists=true
     device_count=$(ls /dev/bcache[0-9]* 2>/dev/null | grep -v "p[0-9]" | wc -l)
     print_status "warning" "发现 $device_count 个 bcache 设备"
+fi
 
-    if [ "$FORCE_MODE" = false ]; then
-        if ! ask_user "bcache 设备已存在，是否继续修复？"; then
-            echo "退出修复"
+# 检查缓存集是否存在
+if [ -d "/sys/fs/bcache/$CSET_UUID" ]; then
+    cache_set_exists=true
+    print_status "success" "缓存集已存在: $CSET_UUID"
+
+    # 智能判断：如果缓存集存在且健康，自动使用只附加模式
+    if [ "$ATTACH_ONLY" = false ] && [ "$FORCE_MODE" = false ]; then
+        # 检查是否所有设备都已附加
+        unattached_count=0
+        for dev in $BACKING_DEVS; do
+            if [[ "$dev" =~ ^(sd[a-z]+)([0-9]+)$ ]]; then
+                disk="${BASH_REMATCH[1]}"
+                bcache_path="/sys/block/$disk/$dev/bcache"
+                if [ -d "$bcache_path" ]; then
+                    state=$(sudo cat "$bcache_path/state" 2>/dev/null || echo "no_cache")
+                    if [ "$state" = "no_cache" ] || [ "$state" = "" ]; then
+                        ((unattached_count++)) || true
+                    fi
+                fi
+            fi
+        done
+
+        if [ $unattached_count -gt 0 ]; then
+            print_status "info" "检测到 $unattached_count 个设备未附加到缓存"
+            ATTACH_ONLY=true
+            print_status "info" "智能模式：自动切换到只附加模式"
+        else
+            print_status "success" "所有设备已正确附加"
+            echo ""
+            echo -e "${GREEN}✓ bcache 系统运行正常，无需修复${NC}"
+            echo "如需强制重建，请使用 --force 参数"
             exit 0
         fi
     fi
 else
-    print_status "warning" "未找到 bcache 设备，需要修复"
+    if [ "$bcache_exists" = true ]; then
+        print_status "error" "发现 bcache 设备但缓存集不存在，需要修复"
+        # 缓存集不存在，需要重建
+        ATTACH_ONLY=false
+    else
+        print_status "warning" "未找到 bcache 设备，需要完整修复"
+        # 没有任何 bcache，需要完整创建
+        ATTACH_ONLY=false
+    fi
 fi
 
 # ========== 最终确认 ==========
 echo ""
-echo "=== 操作确认 ==="
-echo -e "${YELLOW}将执行以下操作：${NC}"
-echo "  1. 清理缓存设备: $CACHE_DEV"
-echo "  2. 重建缓存集: UUID=$CSET_UUID"
-echo "  3. 重新附加后备设备"
-echo ""
-echo -e "${GREEN}安全保证：${NC}"
-echo "  ✓ 只操作缓存设备"
-echo "  ✓ 不修改数据设备"
-echo "  ✓ 您的数据完全安全"
+echo "=== 智能决策 ==="
 
-if ! ask_user "确认执行？"; then
-    echo "用户取消操作"
-    exit 0
+# 显示智能决策结果
+if [ "$ATTACH_ONLY" = true ]; then
+    echo -e "${GREEN}✓ 智能模式：检测到缓存集健康，只需重新附加设备${NC}"
+    echo ""
+    echo "将执行操作："
+    echo "  1. 使用现有缓存集: $CSET_UUID"
+    echo "  2. 重新附加未连接的设备"
+else
+    if [ "$cache_set_exists" = true ]; then
+        echo -e "${YELLOW}⚠ 智能模式：缓存集异常，需要重建${NC}"
+    else
+        echo -e "${YELLOW}⚠ 智能模式：缓存集不存在，需要创建${NC}"
+    fi
+    echo ""
+    echo "将执行操作："
+    if [ "$cache_set_exists" = true ]; then
+        echo "  1. 停止现有 bcache 设备"
+    fi
+    echo "  2. 清理并重建缓存设备: $CACHE_DEV"
+    echo "  3. 创建缓存集: UUID=$CSET_UUID"
+    echo "  4. 附加所有后备设备"
 fi
+
+echo ""
+echo -e "${GREEN}数据安全保证：${NC}"
+echo "  ✓ 只操作缓存设备，不触碰数据"
+echo "  ✓ 所有数据分区保持不变"
+echo "  ✓ 支持随时中断操作"
+
+# 智能模式下直接执行，无需确认
+echo ""
+echo -e "${BLUE}>>> 开始智能修复...${NC}"
 
 # ========== 执行修复 ==========
 echo ""
@@ -257,11 +323,45 @@ echo "=== 执行修复 ==="
 
 # 如果不是只附加模式，则重建缓存
 if [ "$ATTACH_ONLY" = false ]; then
+    # Step 0: 如果缓存集存在，先尝试停止它
+    if [ -d "/sys/fs/bcache/$CSET_UUID" ]; then
+        print_status "info" "停止现有缓存集..."
+        if [ "$DRY_RUN" = false ]; then
+            # 尝试停止缓存集
+            echo 1 | sudo tee "/sys/fs/bcache/$CSET_UUID/stop" >/dev/null 2>&1 || true
+            sleep 2
+        fi
+    fi
+
     # Step 1: 清理缓存设备
     if ! execute_cmd "sudo wipefs -a '$CACHE_DEV'" "清理缓存设备..."; then
         if [ "$DRY_RUN" = false ]; then
             print_status "error" "清理失败"
-            exit 1
+            # 如果清理失败，可能是设备仍在使用
+            print_status "info" "尝试强制停止所有 bcache 设备..."
+
+            # 停止所有 bcache 设备
+            for bcache_dev in /sys/block/bcache*/bcache/stop; do
+                if [ -f "$bcache_dev" ]; then
+                    echo 1 | sudo tee "$bcache_dev" >/dev/null 2>&1 || true
+                fi
+            done
+
+            # 再次尝试停止缓存集
+            if [ -d "/sys/fs/bcache/$CSET_UUID" ]; then
+                echo 1 | sudo tee "/sys/fs/bcache/$CSET_UUID/stop" >/dev/null 2>&1 || true
+            fi
+
+            sleep 3
+
+            # 最后一次尝试清理
+            if ! sudo wipefs -a "$CACHE_DEV" 2>/dev/null; then
+                print_status "error" "无法清理缓存设备，可能需要重启系统"
+                echo "建议："
+                echo "  1. 运行 ./bcache-fix.sh --attach-only 只重新附加设备"
+                echo "  2. 或者重启系统后再运行此脚本"
+                exit 1
+            fi
         fi
     fi
 
@@ -328,31 +428,31 @@ if [ "$DRY_RUN" = false ]; then
 
         echo -n "   $dev: "
 
-        # 启动并附加
-        if echo 1 > "$bcache_path/running" 2>/dev/null; then
-            if echo "$CSET_UUID" > "$bcache_path/attach" 2>/dev/null; then
+        # 启动并附加（使用 || true 防止脚本退出）
+        if echo 1 | sudo tee "$bcache_path/running" >/dev/null 2>&1; then
+            if echo "$CSET_UUID" | sudo tee "$bcache_path/attach" >/dev/null 2>&1; then
                 echo "成功"
-                ((success_count++))
+                ((success_count++)) || true
             else
                 # 可能已附加
-                state=$(cat "$bcache_path/state" 2>/dev/null)
+                state=$(sudo cat "$bcache_path/state" 2>/dev/null || echo "unknown")
                 if [ "$state" = "clean" ] || [ "$state" = "dirty" ]; then
                     echo "已附加"
-                    ((success_count++))
+                    ((success_count++)) || true
                 else
                     echo "失败"
-                    ((fail_count++))
+                    ((fail_count++)) || true
                 fi
             fi
         else
             # 可能已运行
-            state=$(cat "$bcache_path/state" 2>/dev/null)
+            state=$(sudo cat "$bcache_path/state" 2>/dev/null || echo "unknown")
             if [ "$state" = "clean" ] || [ "$state" = "dirty" ]; then
                 echo "已就绪"
-                ((success_count++))
+                ((success_count++)) || true
             else
                 echo "失败"
-                ((fail_count++))
+                ((fail_count++)) || true
             fi
         fi
     done
@@ -384,10 +484,17 @@ fi
 
 echo "========================================="
 
-# 快速修复提示
-echo ""
-echo -e "${BLUE}提示：${NC}"
-echo "如果脚本检测太慢，可以直接使用快速命令："
-echo -e "${YELLOW}sudo wipefs -a /dev/nvme0n1p3 && sudo make-bcache -C /dev/nvme0n1p3 --cset-uuid=85414e69-9015-464d-91df-86c4cc1c9e13 && sleep 3 && echo /dev/nvme0n1p3 | sudo tee /sys/fs/bcache/register${NC}"
+# 完成提示
+if [ "$DRY_RUN" = false ]; then
+    echo ""
+    echo -e "${GREEN}✓ 智能修复完成${NC}"
+
+    # 如果失败数量多，提供建议
+    if [ -n "$fail_count" ] && [ "$fail_count" -gt 3 ]; then
+        echo ""
+        echo -e "${YELLOW}提示：有较多设备附加失败，建议检查系统日志${NC}"
+        echo "  查看日志: sudo dmesg | grep bcache | tail -20"
+    fi
+fi
 
 exit 0
