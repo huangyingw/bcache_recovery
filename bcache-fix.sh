@@ -73,7 +73,7 @@ acquire_lock() {
 }
 
 # 获取锁（除了 --help 和 --health-check 以外的操作都需要锁）
-if [ "$1" != "--help" ] && [ "$1" != "-h" ] && [ "$1" != "--health-check" ]; then
+if [ "${1:-}" != "--help" ] && [ "${1:-}" != "-h" ] && [ "${1:-}" != "--health-check" ]; then
     acquire_lock
 fi
 
