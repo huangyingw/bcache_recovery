@@ -87,6 +87,7 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
+CYAN='\033[0;36m'
 NC='\033[0m' # No Color
 
 # 默认配置
@@ -118,7 +119,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --dry-run)
             DRY_RUN=true
-            echo -e "${BLUE}>>> 演练模式：只显示将要执行的操作 <<<${NC}"
+            echo -e "${CYAN}>>> 演练模式：只显示将要执行的操作 <<<${NC}"
             shift
             ;;
         --attach-only)
@@ -189,8 +190,8 @@ perform_health_check() {
         echo -e "  ${GREEN}✓${NC} 缓存集存在: $CSET_UUID"
 
         # 检查缓存集详细信息
-        local cache_available=$(cat "/sys/fs/bcache/$CSET_UUID/cache_available_percent" 2>/dev/null || echo "未知")
-        local congested=$(cat "/sys/fs/bcache/$CSET_UUID/congested" 2>/dev/null || echo "未知")
+        local cache_available=$(sudo cat "/sys/fs/bcache/$CSET_UUID/cache_available_percent" 2>/dev/null || echo "未知")
+        local congested=$(sudo cat "/sys/fs/bcache/$CSET_UUID/congested" 2>/dev/null || echo "未知")
 
         echo "    可用空间: ${cache_available}%"
         echo "    拥塞状态: $congested"
@@ -217,9 +218,9 @@ perform_health_check() {
             device=$(echo "$dev_path" | awk -F'/' '{print $5}')
 
             if [[ ! "$device" =~ ^(nvme|bcache) ]]; then
-                state=$(cat "$dev_path/state" 2>/dev/null || echo "no_cache")
-                cache_mode=$(cat "$dev_path/cache_mode" 2>/dev/null || echo "未知")
-                dirty_data=$(cat "$dev_path/dirty_data" 2>/dev/null || echo "0")
+                state=$(sudo cat "$dev_path/state" 2>/dev/null || echo "no_cache")
+                cache_mode=$(sudo cat "$dev_path/cache_mode" 2>/dev/null || echo "未知")
+                dirty_data=$(sudo cat "$dev_path/dirty_data" 2>/dev/null || echo "0")
 
                 if [ "$state" = "clean" ] || [ "$state" = "dirty" ]; then
                     ((healthy_devices++))
@@ -247,8 +248,8 @@ perform_health_check() {
     if [ -d "/sys/fs/bcache/$CSET_UUID/stats_total" ]; then
         echo ""
         echo "性能统计："
-        local cache_hits=$(cat "/sys/fs/bcache/$CSET_UUID/stats_total/cache_hits" 2>/dev/null || echo "0")
-        local cache_misses=$(cat "/sys/fs/bcache/$CSET_UUID/stats_total/cache_misses" 2>/dev/null || echo "0")
+        local cache_hits=$(sudo cat "/sys/fs/bcache/$CSET_UUID/stats_total/cache_hits" 2>/dev/null || echo "0")
+        local cache_misses=$(sudo cat "/sys/fs/bcache/$CSET_UUID/stats_total/cache_misses" 2>/dev/null || echo "0")
 
         if [ "$cache_hits" != "0" ] || [ "$cache_misses" != "0" ]; then
             local total_io=$((cache_hits + cache_misses))
@@ -323,7 +324,7 @@ execute_cmd() {
     fi
 
     if [ "$DRY_RUN" = true ]; then
-        echo -e "   ${BLUE}[演练] $cmd${NC}"
+        echo -e "   ${CYAN}[演练] $cmd${NC}"
         return 0
     else
         eval "$cmd"
@@ -351,16 +352,44 @@ if [ -z "$CSET_UUID" ]; then
         fi
     done
 
-    # 如果没有找到，从后备设备读取
+    # 如果没有找到，从后备设备的超级块读取
     if [ $uuid_count -eq 0 ]; then
+        log_message INFO "从后备设备超级块检测 UUID..."
+
+        # 首先尝试从 sysfs 中已注册的 backing 设备读取
         for dev_path in /sys/block/*/*/bcache; do
             if [ -d "$dev_path" ]; then
-                cache_uuid=$(cat "$dev_path/cache/uuid" 2>/dev/null || echo "")
+                # 获取设备名称，如 sda2
+                # dev_path 的格式是 /sys/block/sda/sda2/bcache
+                dev_name=$(basename $(dirname "$dev_path"))
+                backing_dev="/dev/${dev_name}"
+
+                # 验证设备是否存在
+                if [ ! -b "$backing_dev" ]; then
+                    log_message WARNING "设备 $backing_dev 不存在，跳过"
+                    continue
+                fi
+
+                # 使用 bcache-super-show 读取超级块中的 UUID
+                cache_uuid=$(sudo bcache-super-show "$backing_dev" 2>/dev/null | grep "cset.uuid" | awk '{print $2}')
+
                 if [ -n "$cache_uuid" ] && [[ "$cache_uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
-                    detected_uuid="$cache_uuid"
-                    ((uuid_count++))
-                    log_message INFO "从后备设备检测到 UUID: $cache_uuid"
-                    break
+                    # 检查是否与之前检测到的UUID一致
+                    if [ -z "$detected_uuid" ]; then
+                        detected_uuid="$cache_uuid"
+                        ((uuid_count++))
+                        log_message SUCCESS "从后备设备 $backing_dev 检测到 UUID: $cache_uuid"
+                    elif [ "$detected_uuid" != "$cache_uuid" ]; then
+                        # 发现不同的UUID，说明系统中有多个缓存集
+                        ((uuid_count++))
+                        log_message WARNING "发现不同的 UUID: $cache_uuid (来自 $backing_dev)"
+                    else
+                        # UUID一致，静默跳过（只记录到日志文件）
+                        log_message DEBUG "$backing_dev: UUID 一致，已验证"
+                    fi
+                    # 如果已经找到唯一的UUID，继续检查其他设备确保一致性
+                else
+                    log_message DEBUG "$backing_dev: 无法读取UUID或格式不正确"
                 fi
             fi
         done
@@ -401,7 +430,7 @@ if [ -z "$CACHE_DEV" ]; then
         cache_dev_path="/sys/fs/bcache/$CSET_UUID/cache0"
         if [ -d "$cache_dev_path" ]; then
             # 读取缓存设备的块设备路径
-            cache_bdev=$(ls -l "$cache_dev_path" 2>/dev/null | grep -o 'block/.*' | cut -d'/' -f2)
+            cache_bdev=$(sudo ls -l "$cache_dev_path" 2>/dev/null | grep -o 'block/.*' | cut -d'/' -f2)
             if [ -n "$cache_bdev" ]; then
                 detected_cache="/dev/$cache_bdev"
                 ((cache_count++))
@@ -420,7 +449,7 @@ if [ -z "$CACHE_DEV" ]; then
                 fi
 
                 # 检查是否是 bcache 缓存设备
-                if sudo bcache-super-show "$dev" 2>/dev/null | grep -q "cache.state"; then
+                if sudo bcache-super-show "$dev" 2>/dev/null | grep -q "cache device"; then
                     cache_uuid=$(sudo bcache-super-show "$dev" 2>/dev/null | grep "cset.uuid" | awk '{print $2}')
                     if [ -n "$cache_uuid" ] && [ "$cache_uuid" != "(null)" ]; then
                         ((cache_count++))
@@ -862,7 +891,7 @@ if [ "$DRY_RUN" = false ]; then
         echo -e "${RED}失败: $fail_count 个设备${NC}"
     fi
 else
-    echo -e "${BLUE}演练模式完成（未执行实际操作）${NC}"
+    echo -e "${CYAN}演练模式完成（未执行实际操作）${NC}"
 fi
 
 # 最终状态
