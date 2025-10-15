@@ -90,8 +90,8 @@ BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
 # 默认配置
-CACHE_DEV="${BCACHE_CACHE_DEV:-/dev/nvme0n1p3}"
-CSET_UUID="${BCACHE_CSET_UUID:-}"  # 默认为空，将自动检测或生成
+CACHE_DEV="${BCACHE_CACHE_DEV:-}"  # 默认为空，将自动检测
+CSET_UUID="${BCACHE_CSET_UUID:-}"  # 默认为空，将从系统读取
 BACKING_DEVS="${BCACHE_BACKING_DEVS:-}"  # 默认为空，将自动检测
 
 # 模式控制
@@ -158,8 +158,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --help            显示此帮助信息"
             echo ""
             echo "环境变量："
-            echo "  BCACHE_CACHE_DEV    缓存设备路径（默认：/dev/nvme0n1p3）"
-            echo "  BCACHE_CSET_UUID    缓存集UUID（默认：自动检测或生成）"
+            echo "  BCACHE_CACHE_DEV    缓存设备路径（默认：自动检测）"
+            echo "  BCACHE_CSET_UUID    缓存集UUID（默认：从现有系统读取）"
             echo "  BCACHE_BACKING_DEVS 后备设备列表（默认：自动检测）"
             echo ""
             echo "安全特性："
@@ -331,38 +331,152 @@ execute_cmd() {
     fi
 }
 
-# ========== UUID 自动检测 ==========
-# 如果没有指定 UUID，尝试自动检测
-if [ -z "$CSET_UUID" ]; then
-    log_message INFO "自动检测缓存集 UUID..."
+# ========== 智能检测缓存设备和UUID（安全模式）==========
 
-    # 方法1：从现有的 bcache 系统检测
+# 第一步：检测现有的缓存集UUID
+if [ -z "$CSET_UUID" ]; then
+    log_message INFO "从现有系统检测缓存集 UUID..."
+    uuid_count=0
+    detected_uuid=""
+
+    # 从 sysfs 检测现有缓存集
     for uuid_dir in /sys/fs/bcache/*; do
         if [ -d "$uuid_dir" ] && [ "$uuid_dir" != "/sys/fs/bcache/*" ]; then
             potential_uuid=$(basename "$uuid_dir")
             if [[ "$potential_uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
-                CSET_UUID="$potential_uuid"
-                log_message SUCCESS "检测到现有缓存集 UUID: $CSET_UUID"
-                break
+                ((uuid_count++))
+                detected_uuid="$potential_uuid"
+                log_message INFO "发现缓存集 UUID: $potential_uuid"
             fi
         fi
     done
 
-    # 方法2：从缓存设备检测
-    if [ -z "$CSET_UUID" ] && [ -b "$CACHE_DEV" ]; then
-        uuid=$(sudo bcache-super-show "$CACHE_DEV" 2>/dev/null | grep "cset.uuid" | awk '{print $2}')
-        if [ -n "$uuid" ] && [ "$uuid" != "(null)" ]; then
-            CSET_UUID="$uuid"
-            log_message SUCCESS "从缓存设备检测到 UUID: $CSET_UUID"
+    # 如果没有找到，从后备设备读取
+    if [ $uuid_count -eq 0 ]; then
+        for dev_path in /sys/block/*/*/bcache; do
+            if [ -d "$dev_path" ]; then
+                cache_uuid=$(cat "$dev_path/cache/uuid" 2>/dev/null || echo "")
+                if [ -n "$cache_uuid" ] && [[ "$cache_uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+                    detected_uuid="$cache_uuid"
+                    ((uuid_count++))
+                    log_message INFO "从后备设备检测到 UUID: $cache_uuid"
+                    break
+                fi
+            fi
+        done
+    fi
+
+    if [ $uuid_count -eq 1 ]; then
+        CSET_UUID="$detected_uuid"
+        log_message SUCCESS "使用检测到的唯一 UUID: $CSET_UUID"
+    elif [ $uuid_count -gt 1 ]; then
+        log_message ERROR "检测到多个缓存集，无法自动选择"
+        echo "请使用环境变量指定："
+        echo "  export BCACHE_CSET_UUID=<your-uuid>"
+        exit 1
+    else
+        log_message ERROR "未检测到现有缓存集 UUID"
+        echo ""
+        echo "无法检测到 bcache 系统的 UUID。可能的原因："
+        echo "  1. bcache 系统尚未初始化"
+        echo "  2. 系统重启后 bcache 信息丢失"
+        echo ""
+        echo "如果这是首次配置，请手动指定 UUID："
+        echo "  export BCACHE_CSET_UUID=$(uuidgen)"
+        echo ""
+        echo "如果是修复现有系统，请提供之前的 UUID："
+        echo "  export BCACHE_CSET_UUID=<your-existing-uuid>"
+        exit 1
+    fi
+fi
+
+# 第二步：检测缓存设备
+if [ -z "$CACHE_DEV" ]; then
+    log_message INFO "智能检测缓存设备..."
+    cache_count=0
+    detected_cache=""
+
+    # 方法1：从现有缓存集检测
+    if [ -d "/sys/fs/bcache/$CSET_UUID" ]; then
+        cache_dev_path="/sys/fs/bcache/$CSET_UUID/cache0"
+        if [ -d "$cache_dev_path" ]; then
+            # 读取缓存设备的块设备路径
+            cache_bdev=$(ls -l "$cache_dev_path" 2>/dev/null | grep -o 'block/.*' | cut -d'/' -f2)
+            if [ -n "$cache_bdev" ]; then
+                detected_cache="/dev/$cache_bdev"
+                ((cache_count++))
+                log_message INFO "从缓存集检测到设备: $detected_cache"
+            fi
         fi
     fi
 
-    # 方法3：生成新的 UUID
-    if [ -z "$CSET_UUID" ]; then
-        CSET_UUID=$(uuidgen)
-        log_message WARNING "未检测到现有 UUID，生成新的: $CSET_UUID"
+    # 方法2：扫描所有 NVMe 设备查找 bcache 缓存
+    if [ $cache_count -eq 0 ]; then
+        for dev in /dev/nvme*n*p*; do
+            if [ -b "$dev" ]; then
+                # 跳过已挂载的设备
+                if mount | grep -q "^$dev "; then
+                    continue
+                fi
+
+                # 检查是否是 bcache 缓存设备
+                if sudo bcache-super-show "$dev" 2>/dev/null | grep -q "cache.state"; then
+                    cache_uuid=$(sudo bcache-super-show "$dev" 2>/dev/null | grep "cset.uuid" | awk '{print $2}')
+                    if [ -n "$cache_uuid" ] && [ "$cache_uuid" != "(null)" ]; then
+                        ((cache_count++))
+                        detected_cache="$dev"
+                        log_message INFO "检测到缓存设备: $dev (UUID: $cache_uuid)"
+
+                        # 如果UUID不匹配，警告
+                        if [ -n "$CSET_UUID" ] && [ "$cache_uuid" != "$CSET_UUID" ]; then
+                            log_message WARNING "缓存设备UUID不匹配: 期望 $CSET_UUID，实际 $cache_uuid"
+                        fi
+                    fi
+                fi
+            fi
+        done
+    fi
+
+    # 根据检测结果决定
+    if [ $cache_count -eq 0 ]; then
+        log_message ERROR "未检测到任何 bcache 缓存设备"
+        echo ""
+        echo "无法自动检测缓存设备。可能的原因："
+        echo "  1. 缓存设备未初始化为 bcache 格式"
+        echo "  2. 缓存设备元数据损坏"
+        echo "  3. 系统没有配置 bcache 缓存"
+        echo ""
+        echo "可用的 NVMe 设备（仅供参考）："
+        for dev in /dev/nvme*n*p*; do
+            if [ -b "$dev" ]; then
+                size_bytes=$(sudo blockdev --getsize64 "$dev" 2>/dev/null || echo "0")
+                size_gb=$((size_bytes / 1024 / 1024 / 1024))
+                mounted=""
+                if mount | grep -q "^$dev "; then
+                    mounted="（已挂载）"
+                fi
+                echo "  $dev: ${size_gb}GB $mounted"
+            fi
+        done
+        echo ""
+        echo "安全提示：脚本不会自动选择设备"
+        echo "如果您确定要使用某个设备作为缓存，请手动指定："
+        echo "  export BCACHE_CACHE_DEV=/dev/nvmeXnYpZ"
+        echo ""
+        echo "警告：指定的设备将被格式化为 bcache 缓存！"
+        exit 1
+    elif [ $cache_count -eq 1 ]; then
+        CACHE_DEV="$detected_cache"
+        log_message SUCCESS "使用唯一的缓存设备: $CACHE_DEV"
+    else
+        log_message ERROR "检测到多个缓存设备（$cache_count 个），无法自动选择"
+        echo "请使用环境变量指定："
+        echo "  export BCACHE_CACHE_DEV=/dev/nvmeXnYpZ"
+        exit 1
     fi
 fi
+
+log_message INFO "最终配置 - 缓存设备: $CACHE_DEV, UUID: $CSET_UUID"
 
 # ========== 配置检测（可选） ==========
 if [ "$FAST_MODE" = false ]; then
@@ -443,8 +557,20 @@ print_status "info" "后备设备: $(echo $BACKING_DEVS | wc -w) 个"
 # 验证缓存设备存在
 if [ ! -b "$CACHE_DEV" ]; then
     print_status "error" "缓存设备 $CACHE_DEV 不存在"
-    echo "请检查设备路径或使用环境变量指定："
-    echo "  export BCACHE_CACHE_DEV=/dev/nvme0n1p3"
+    echo ""
+    echo "可用的 NVMe 设备："
+    for dev in /dev/nvme*n*p*; do
+        if [ -b "$dev" ]; then
+            size_bytes=$(sudo blockdev --getsize64 "$dev" 2>/dev/null || echo "0")
+            size_gb=$((size_bytes / 1024 / 1024 / 1024))
+            mounted=$(mount | grep "$dev" | awk '{print $3}' || echo "未挂载")
+            echo "  $dev: ${size_gb}GB - $mounted"
+        fi
+    done
+    echo ""
+    echo "请使用环境变量指定缓存设备："
+    echo "  export BCACHE_CACHE_DEV=/dev/nvmeXnYpZ"
+    echo "  $0"
     exit 1
 fi
 
